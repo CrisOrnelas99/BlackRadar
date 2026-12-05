@@ -113,7 +113,7 @@ jobs:
         run: |
           tool_dir="$RUNNER_TEMP/go-tools"
           mkdir -p "$tool_dir"
-          GOBIN="$tool_dir" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          GOBIN="$tool_dir" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           "$tool_dir/govulncheck" ./...
 
       - name: Set up Node.js

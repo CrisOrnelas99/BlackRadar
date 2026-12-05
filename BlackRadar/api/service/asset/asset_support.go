@@ -9,9 +9,9 @@ import (
 
 	"blackradar/api/common/pagination"
 	"blackradar/api/model"
-	platformdb "blackradar/api/platform/db"
 	appcontext "blackradar/api/platform/requestcontext"
 	assetrepository "blackradar/api/repository/asset"
+	auditservice "blackradar/api/service/audit"
 )
 
 var displayAcronyms = map[string]string{
@@ -105,12 +105,26 @@ func assetListTextTooLong(query model.AssetListQuery) bool {
 	return false
 }
 
-func runAssetAuditTransaction(ec *appcontext.GinContext, operation func(*appcontext.GinContext) error) error {
-	return platformdb.WithinRequestTransaction(ec, operation)
+func (s *assetServiceImpl) recordAssetAudit(ec *appcontext.GinContext, userID, action string, asset model.Asset) error {
+	if s.auditService == nil {
+		return nil
+	}
+	return s.auditService.Record(ec, auditservice.EventInput{
+		ActorUserID: &userID, Action: action, ResourceType: "asset",
+		ResourceID: &asset.ID, Result: auditservice.ResultSucceeded,
+	})
 }
 
 // normalizeAssetDisplayFields normalizes user-visible asset fields before persistence.
 func normalizeAssetDisplayFields(asset model.Asset) model.Asset {
+	// Only inventory fields are accepted from callers. Identity, ownership,
+	// assessment state and relationships are initialized by the workflow.
+	asset = model.Asset{
+		Name: asset.Name, Type: asset.Type, Description: asset.Description,
+		OperatingSystem: asset.OperatingSystem, Vendor: asset.Vendor,
+		Product: asset.Product, Version: asset.Version, DeviceModel: asset.DeviceModel,
+		Owner: asset.Owner, Criticality: asset.Criticality,
+	}
 	asset.Name = normalizeDisplayText(asset.Name)
 	asset.Type = normalizeDisplayText(asset.Type)
 	asset.Description = normalizeOptionalText(asset.Description)
@@ -125,6 +139,29 @@ func normalizeAssetDisplayFields(asset model.Asset) model.Asset {
 	}
 	asset.Criticality = normalizeDisplayText(asset.Criticality)
 	return asset
+}
+
+// normalizedAssetSignature defines the case-insensitive inventory identity used
+// for duplicate checks, independently of how those values are displayed.
+func normalizedAssetSignature(asset model.Asset) model.Asset {
+	asset.Name = strings.ToLower(strings.TrimSpace(asset.Name))
+	asset.Type = strings.ToLower(strings.TrimSpace(asset.Type))
+	asset.Owner = strings.ToLower(strings.TrimSpace(asset.Owner))
+	asset.Criticality = strings.ToLower(strings.TrimSpace(asset.Criticality))
+	asset.OperatingSystem = lowercaseOptionalText(asset.OperatingSystem)
+	asset.Vendor = lowercaseOptionalText(asset.Vendor)
+	asset.Product = lowercaseOptionalText(asset.Product)
+	asset.Version = lowercaseOptionalText(asset.Version)
+	asset.DeviceModel = lowercaseOptionalText(asset.DeviceModel)
+	return asset
+}
+
+func lowercaseOptionalText(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	normalized := strings.ToLower(strings.TrimSpace(*value))
+	return &normalized
 }
 
 func normalizeOptionalText(value *string) *string {

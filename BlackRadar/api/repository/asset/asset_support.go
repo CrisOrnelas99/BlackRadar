@@ -2,14 +2,12 @@
 package repository
 
 import (
-	"errors"
-	"fmt"
-	"strings"
-
-	commonid "blackradar/api/common/id"
 	"blackradar/api/model"
 	platformdb "blackradar/api/platform/db"
 	appcontext "blackradar/api/platform/requestcontext"
+	"errors"
+	"fmt"
+	"strings"
 
 	"gorm.io/gorm"
 )
@@ -137,7 +135,7 @@ func (r *AssetRepository) dbForContext(ec *appcontext.GinContext) *gorm.DB {
 
 // loadActiveVulnerabilitiesForAsset loads active vulnerability assignments for an asset.
 func (r *AssetRepository) loadActiveVulnerabilitiesForAsset(ec *appcontext.GinContext, asset *model.Asset, userID string) error {
-	vulnerabilities, err := r.FindVulnerabilitiesForAsset(ec, asset.ID, userID)
+	vulnerabilities, err := r.findVulnerabilitiesForAsset(ec, asset.ID, userID)
 	if err != nil {
 		return err
 	}
@@ -145,13 +143,14 @@ func (r *AssetRepository) loadActiveVulnerabilitiesForAsset(ec *appcontext.GinCo
 	return nil
 }
 
-// FindVulnerabilitiesForAsset returns active vulnerabilities attached to an owned asset.
-func (r *AssetRepository) FindVulnerabilitiesForAsset(ec *appcontext.GinContext, assetID string, userID string) ([]model.Vulnerability, error) {
+// findVulnerabilitiesForAsset returns active vulnerabilities attached to an owned asset.
+func (r *AssetRepository) findVulnerabilitiesForAsset(ec *appcontext.GinContext, assetID string, userID string) ([]model.Vulnerability, error) {
 	var vulnerabilities []model.Vulnerability
 	err := r.dbForContext(ec).WithContext(ec.RequestContext()).
 		Model(&model.Vulnerability{}).
 		Joins("JOIN asset_vulnerabilities av ON av.vulnerability_id = vulnerabilities.id AND av.deleted_at IS NULL").
-		Where("av.asset_id = ? AND vulnerabilities.organization_id = (SELECT organization_id FROM users WHERE id = ?) AND vulnerabilities.deleted_at IS NULL", assetID, userID).
+		Joins("JOIN assets a ON a.id = av.asset_id AND a.deleted_at IS NULL").
+		Where("av.asset_id = ? AND a.organization_id = (SELECT organization_id FROM users WHERE id = ?) AND vulnerabilities.organization_id = a.organization_id", assetID, userID).
 		Order("vulnerabilities.id").
 		Find(&vulnerabilities).Error
 	if err != nil {
@@ -234,56 +233,27 @@ func (r *AssetRepository) loadAffectedAssetCounts(ec *appcontext.GinContext, vul
 	return nil
 }
 
-// createAssetAssessmentWithRandomID persists an asset assessment with a random public identifier.
-func createAssetAssessmentWithRandomID(tx *gorm.DB, assessment *model.AssetAssessment) error {
-	for attempt := 0; attempt < 3; attempt++ {
-		identifier, err := commonid.New()
-		if err != nil {
-			return err
-		}
-		assessment.ID = identifier
-
-		err = tx.Create(assessment).Error
-		if err == nil {
-			return nil
-		}
-
-		databaseErr := platformdb.TranslateDatabaseError(err)
-		if errors.Is(databaseErr, platformdb.ErrUniqueViolation) && platformdb.IsPrimaryKeyViolation(err) {
-			continue
-		}
-		return err
-	}
-
-	return fmt.Errorf("exhausted random id retries for asset assessment")
-}
-
-// deleteOrphanedVulnerability removes a vulnerability when no assets still reference it.
-func deleteOrphanedVulnerability(tx *gorm.DB, vulnerability model.Vulnerability) error {
-	var count int64
-	if err := tx.Model(&model.AssetVulnerability{}).
-		Where("vulnerability_id = ? AND deleted_at IS NULL", vulnerability.ID).
-		Count(&count).Error; err != nil {
-		return err
-	}
-	if count > 0 {
+// translateAssetDatabaseError preserves both the repository category and driver cause.
+func translateAssetDatabaseError(err error) error {
+	if err == nil {
 		return nil
 	}
-	return tx.Delete(&vulnerability).Error
-}
-
-// setUpdatedBy records the authenticated user as the last updater when available.
-func setUpdatedBy(ec *appcontext.GinContext, target *model.Model) {
-	if ec == nil || target == nil {
-		return
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrRecordNotFound
 	}
-
-	userID, err := ec.UserID()
-	if err != nil {
-		return
+	databaseErr := platformdb.TranslateDatabaseError(err)
+	switch {
+	case errors.Is(databaseErr, platformdb.ErrUniqueViolation) && platformdb.IsPrimaryKeyViolation(err):
+		return fmt.Errorf("%w: %w", ErrPrimaryKeyViolation, databaseErr)
+	case errors.Is(databaseErr, platformdb.ErrForeignKeyViolation):
+		return fmt.Errorf("%w: %w", ErrForeignKeyViolation, databaseErr)
+	case errors.Is(databaseErr, platformdb.ErrNotNullViolation):
+		return fmt.Errorf("%w: %w", ErrNotNullViolation, databaseErr)
+	case errors.Is(databaseErr, platformdb.ErrCheckConstraintViolation):
+		return fmt.Errorf("%w: %w", ErrCheckConstraintViolation, databaseErr)
+	default:
+		return fmt.Errorf("%w: %w", ErrPersistenceFailure, databaseErr)
 	}
-
-	target.UpdatedByID = &userID
 }
 
 // optionalAssetString returns the pointed string value or an empty string.

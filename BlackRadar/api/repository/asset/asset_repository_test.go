@@ -144,11 +144,22 @@ func TestAssetRepositoryDatabasePrefersContextDB(t *testing.T) {
 	}
 }
 
-// TestAssetRepositoryCreateForUserRejectsInvalidInput verifies invalid asset input is rejected before database use.
-func TestAssetRepositoryCreateForUserRejectsInvalidInput(t *testing.T) {
+// Missing authenticated scope must fail before any scoped database operation.
+func TestAssetRepositoryRejectsMissingScope(t *testing.T) {
 	repo := NewAssetRepository(nil)
-
-	if _, err := repo.CreateForUser(nil, "", model.Asset{}); !errors.Is(err, ErrNotNullViolation) {
-		t.Fatalf("expected invalid data error, got %v", err)
+	for name, operation := range map[string]func() error{
+		"read":            func() error { _, err := repo.FindAsset(nil, model.Asset{}); return err },
+		"signature":       func() error { _, err := repo.ExistsBySignature(nil, model.Asset{}); return err },
+		"update":          func() error { return repo.UpdateAsset(nil, model.Asset{}) },
+		"delete":          func() error { return repo.DeleteAsset(nil, model.Asset{}) },
+		"relationships":   func() error { return repo.DeleteRelationships(nil, model.Asset{}) },
+		"assessment":      func() error { return repo.DeleteAssessment(nil, model.Asset{}) },
+		"vulnerabilities": func() error { return repo.DeleteUnreferencedVulnerabilities(nil, model.Asset{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := operation(); !errors.Is(err, appcontext.ErrContextNotInitialized) {
+				t.Fatalf("expected missing scope error, got %v", err)
+			}
+		})
 	}
 }
