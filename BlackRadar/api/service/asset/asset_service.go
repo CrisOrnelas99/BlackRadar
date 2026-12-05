@@ -4,7 +4,9 @@ package service
 import (
 	"blackradar/api/common/pagination"
 	"blackradar/api/model"
+	platformdb "blackradar/api/platform/db"
 	appcontext "blackradar/api/platform/requestcontext"
+	transactionboundary "blackradar/api/platform/transaction"
 	assetrepository "blackradar/api/repository/asset"
 	assetriskservice "blackradar/api/service/asset_risk"
 	auditservice "blackradar/api/service/audit"
@@ -12,14 +14,18 @@ import (
 
 // assetServiceImpl implements asset business workflows.
 type assetServiceImpl struct {
-	assetRepository assetrepository.AssetRepositoryInterface
-	auditService    auditservice.Service
+	assetRepository   assetrepository.AssetRepositoryInterface
+	auditService      auditservice.Service
+	transactionRunner transactionboundary.Runner
 }
+
+var _ AssetService = (*assetServiceImpl)(nil)
 
 // NewAssetService creates an asset service backed by the supplied repository.
 func NewAssetService(assetRepository assetrepository.AssetRepositoryInterface, auditServices ...auditservice.Service) *assetServiceImpl {
 	service := &assetServiceImpl{
-		assetRepository: assetRepository,
+		assetRepository:   assetRepository,
+		transactionRunner: platformdb.RequestTransactionRunner{},
 	}
 	if len(auditServices) > 0 {
 		service.auditService = auditServices[0]
@@ -62,45 +68,37 @@ func (s *assetServiceImpl) GetAssetSummary(ec *appcontext.GinContext) (model.Ass
 
 // GetAsset returns a single asset in the authenticated user's organization.
 func (s *assetServiceImpl) GetAsset(ec *appcontext.GinContext, id string) (model.Asset, error) {
-	userID, err := authenticatedUserID(ec)
-	if err != nil {
+	if _, err := authenticatedUserID(ec); err != nil {
 		return model.Asset{}, err
 	}
-	asset, err := s.assetRepository.FindByIDForUser(ec, id, userID)
+	asset, err := s.assetRepository.FindAsset(ec, model.Asset{Model: model.Model{ID: id}})
 	return asset, translateAssetRepositoryError(err)
 }
 
-// GetAssetVulnerabilities returns active vulnerabilities attached to an owned asset.
+// GetAssetVulnerabilities returns active vulnerabilities attached to a scoped asset.
 func (s *assetServiceImpl) GetAssetVulnerabilities(ec *appcontext.GinContext, id string) ([]model.Vulnerability, error) {
-	userID, err := authenticatedUserID(ec)
+	asset, err := s.GetAsset(ec, id)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.assetRepository.FindByIDForUser(ec, id, userID); err != nil {
-		return nil, translateAssetRepositoryError(err)
-	}
-	vulnerabilities, err := s.assetRepository.FindVulnerabilitiesForAsset(ec, id, userID)
-	return vulnerabilities, translateAssetRepositoryError(err)
+	return asset.Vulnerabilities, nil
 }
 
 // CreateAsset validates and creates a new asset for the authenticated user.
 func (s *assetServiceImpl) CreateAsset(ec *appcontext.GinContext, asset model.Asset) (model.Asset, error) {
-	return s.createAsset(ec, asset, "asset.create")
-}
-
-func (s *assetServiceImpl) createAsset(ec *appcontext.GinContext, asset model.Asset, action string) (model.Asset, error) {
 	asset = normalizeAssetDisplayFields(asset)
 	asset.RiskLevel = assetriskservice.CalculateRiskLevel(asset.Criticality, nil)
 	if err := validateAsset(asset); err != nil {
 		return model.Asset{}, ErrInvalidAssetData
 	}
-
 	userID, err := authenticatedUserID(ec)
 	if err != nil {
 		return model.Asset{}, err
 	}
+	asset.UserID = userID
+	asset.OrganizationID = model.SingleOrganizationID
 
-	exists, err := s.assetRepository.ExistsBySignatureForUser(ec, asset, userID)
+	exists, err := s.assetRepository.ExistsBySignature(ec, normalizedAssetSignature(asset))
 	if err != nil {
 		return model.Asset{}, translateAssetRepositoryError(err)
 	}
@@ -108,68 +106,93 @@ func (s *assetServiceImpl) createAsset(ec *appcontext.GinContext, asset model.As
 		return model.Asset{}, ErrDuplicateAsset
 	}
 
-	if s.auditService == nil {
-		created, err := s.assetRepository.CreateForUser(ec, userID, asset)
-		return created, translateAssetRepositoryError(err)
-	}
 	var created model.Asset
-	err = runAssetAuditTransaction(ec, func(txContext *appcontext.GinContext) error {
-		var createErr error
-		created, createErr = s.assetRepository.CreateForUser(txContext, userID, asset)
-		if createErr != nil {
-			return translateAssetRepositoryError(createErr)
+	err = s.transactionRunner.Run(ec, func(txContext *appcontext.GinContext) error {
+		assessment, err := s.assetRepository.CreateAssessment(txContext, model.AssetAssessment{
+			CPEReviewStatus: model.AssetCPEReviewStatusNeedsReview,
+		})
+		if err != nil {
+			return err
 		}
-		return s.auditService.Record(txContext, auditservice.EventInput{ActorUserID: &userID, Action: action, ResourceType: "asset", ResourceID: &created.ID, Result: auditservice.ResultSucceeded})
+		asset.AssetAssessmentID = &assessment.ID
+		created, err = s.assetRepository.CreateAsset(txContext, asset)
+		if err != nil {
+			return err
+		}
+		created.Assessment = &assessment
+		return s.recordAssetAudit(txContext, userID, "asset.create", created)
 	})
-	return created, err
+	if err != nil {
+		return model.Asset{}, translateAssetRepositoryError(err)
+	}
+	return created, nil
 }
 
-// UpdateAsset validates and updates an existing asset for the authenticated user.
+// UpdateAsset validates and updates inventory fields of an existing asset.
 func (s *assetServiceImpl) UpdateAsset(ec *appcontext.GinContext, id string, asset model.Asset) (model.Asset, error) {
 	asset = normalizeAssetDisplayFields(asset)
 	if err := validateAsset(asset); err != nil {
 		return model.Asset{}, ErrInvalidAssetData
 	}
-
 	userID, err := authenticatedUserID(ec)
 	if err != nil {
 		return model.Asset{}, err
 	}
+	asset.ID = id
 
-	if s.auditService == nil {
-		updated, err := s.assetRepository.UpdateForUser(ec, id, userID, asset)
-		return updated, translateAssetRepositoryError(err)
-	}
 	var updated model.Asset
-	err = runAssetAuditTransaction(ec, func(txContext *appcontext.GinContext) error {
-		var updateErr error
-		updated, updateErr = s.assetRepository.UpdateForUser(txContext, id, userID, asset)
-		if updateErr != nil {
-			return translateAssetRepositoryError(updateErr)
+	err = s.transactionRunner.Run(ec, func(txContext *appcontext.GinContext) error {
+		if err := s.assetRepository.UpdateAsset(txContext, asset); err != nil {
+			return err
 		}
-		return s.auditService.Record(txContext, auditservice.EventInput{ActorUserID: &userID, Action: "asset.update", ResourceType: "asset", ResourceID: &updated.ID, Result: auditservice.ResultSucceeded})
+		var err error
+		updated, err = s.assetRepository.FindAsset(txContext, asset)
+		if err != nil {
+			return err
+		}
+		return s.recordAssetAudit(txContext, userID, "asset.update", updated)
 	})
-	return updated, err
+	if err != nil {
+		return model.Asset{}, translateAssetRepositoryError(err)
+	}
+	return updated, nil
 }
 
-// DeleteAsset removes an asset in the authenticated user's organization.
+// DeleteAsset removes an asset and its dependent data in one transaction.
 func (s *assetServiceImpl) DeleteAsset(ec *appcontext.GinContext, id string) (model.Asset, error) {
 	userID, err := authenticatedUserID(ec)
 	if err != nil {
 		return model.Asset{}, err
 	}
-	if s.auditService == nil {
-		asset, err := s.assetRepository.DeleteForUser(ec, id, userID)
-		return asset, translateAssetRepositoryError(err)
-	}
 	var deleted model.Asset
-	err = runAssetAuditTransaction(ec, func(txContext *appcontext.GinContext) error {
-		var deleteErr error
-		deleted, deleteErr = s.assetRepository.DeleteForUser(txContext, id, userID)
-		if deleteErr != nil {
-			return translateAssetRepositoryError(deleteErr)
+	err = s.transactionRunner.Run(ec, func(txContext *appcontext.GinContext) error {
+		var err error
+		deleted, err = s.assetRepository.FindAsset(txContext, model.Asset{Model: model.Model{ID: id}})
+		if err != nil {
+			return err
 		}
-		return s.auditService.Record(txContext, auditservice.EventInput{ActorUserID: &userID, Action: "asset.delete", ResourceType: "asset", ResourceID: &deleted.ID, Result: auditservice.ResultSucceeded})
+		if err := s.assetRepository.DeleteRelationships(txContext, deleted); err != nil {
+			return err
+		}
+		if err := s.assetRepository.DeleteAsset(txContext, deleted); err != nil {
+			return err
+		}
+		if deleted.AssetAssessmentID != nil {
+			if err := s.assetRepository.DeleteAssessment(txContext, deleted); err != nil {
+				return err
+			}
+		}
+		// Preserve the existing policy: deleting an asset also removes its
+		// formerly attached vulnerabilities when no active assignments remain.
+		if len(deleted.Vulnerabilities) > 0 {
+			if err := s.assetRepository.DeleteUnreferencedVulnerabilities(txContext, deleted); err != nil {
+				return err
+			}
+		}
+		return s.recordAssetAudit(txContext, userID, "asset.delete", deleted)
 	})
-	return deleted, err
+	if err != nil {
+		return model.Asset{}, translateAssetRepositoryError(err)
+	}
+	return deleted, nil
 }

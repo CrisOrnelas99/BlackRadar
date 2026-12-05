@@ -11,12 +11,12 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"blackradar/api/common/pagination"
 	"blackradar/api/model"
 	appcontext "blackradar/api/platform/requestcontext"
 	assetrepo "blackradar/api/repository/asset"
-	vulnrepo "blackradar/api/repository/vulnerability"
 )
 
 // TestAssetService verifies the happy-path asset service flow.
@@ -24,7 +24,7 @@ func TestAssetService(t *testing.T) {
 	asset := sampleAsset()
 	asset.Vulnerabilities = []model.Vulnerability{{Model: model.Model{ID: "vulnerability-1"}, Title: "Example vulnerability"}}
 	repo := &fakeAssetRepository{asset: asset, assets: []model.Asset{asset}}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 
 	if _, err := svc.GetAssetSummary(ctx); err != nil {
@@ -74,7 +74,7 @@ func TestAssetServiceSupport(t *testing.T) {
 
 // TestAssetServiceValidationAndTranslation verifies validation and error mapping.
 func TestAssetServiceValidationAndTranslation(t *testing.T) {
-	svc := NewAssetService(&fakeAssetRepository{findErr: assetrepo.ErrRecordNotFound})
+	svc := newTestAssetService(&fakeAssetRepository{findErr: assetrepo.ErrRecordNotFound})
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 
 	if _, err := svc.GetAsset(ctx, "00000000-0000-4000-8000-000000000001"); !errors.Is(err, ErrAssetNotFound) {
@@ -114,7 +114,7 @@ func TestAssetServiceErrorsExposeCategories(t *testing.T) {
 
 func TestAssetServiceCreateAssetNormalizesDisplayFields(t *testing.T) {
 	repo := &fakeAssetRepository{}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 	description := "  primary production asset  "
 
@@ -181,7 +181,7 @@ func TestAssetServiceRequiresCPEIdentityFields(t *testing.T) {
 
 func TestAssetServiceDefaultsMissingOwner(t *testing.T) {
 	repo := &fakeAssetRepository{}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 	asset := sampleAsset()
 	asset.Owner = ""
@@ -196,7 +196,7 @@ func TestAssetServiceDefaultsMissingOwner(t *testing.T) {
 
 func TestAssetServiceUpdateAssetIncludesDescription(t *testing.T) {
 	repo := &fakeAssetRepository{}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 	description := "  Updated asset description  "
 
@@ -220,7 +220,7 @@ func TestAssetServiceUpdateAssetIncludesDescription(t *testing.T) {
 
 func TestAssetServiceRejectsDuplicateAssetSignaturePerUser(t *testing.T) {
 	repo := &fakeAssetRepository{signatureExists: true}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 
 	_, err := svc.CreateAsset(ctx, model.Asset{
@@ -239,7 +239,7 @@ func TestAssetServiceRejectsDuplicateAssetSignaturePerUser(t *testing.T) {
 
 func TestAssetServiceRejectsWrongUser(t *testing.T) {
 	repo := &fakeAssetRepository{asset: sampleAsset(), expectedUserID: "00000000-0000-4000-8000-000000000099"}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 
 	if _, err := svc.GetAsset(ctx, "00000000-0000-4000-8000-000000000001"); !errors.Is(err, ErrAssetNotFound) {
@@ -253,7 +253,7 @@ func TestAssetServiceRejectsWrongUser(t *testing.T) {
 func TestAssetServiceGetAssetPageNormalizesQueryAndClampsPage(t *testing.T) {
 	count := int64(17)
 	repo := &fakeAssetRepository{assets: []model.Asset{sampleAsset()}, pageTotalCount: &count}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 	vulnerabilityValue := 2
 
@@ -286,7 +286,7 @@ func TestAssetServiceGetAssetPageNormalizesQueryAndClampsPage(t *testing.T) {
 
 func TestAssetServiceGetAssetPageRejectsInvalidQuery(t *testing.T) {
 	repo := &fakeAssetRepository{}
-	svc := NewAssetService(repo)
+	svc := newTestAssetService(repo)
 	ctx := newServiceContext(t, "00000000-0000-4000-8000-000000000042")
 
 	if _, err := svc.GetAssetPage(ctx, model.AssetListQuery{Pagination: pagination.Request{Page: 1}, SortField: "deletedAt"}); !errors.Is(err, ErrInvalidAssetListQuery) {
@@ -323,6 +323,11 @@ type fakeAssetRepository struct {
 	pageQueries     []model.AssetListQuery
 	pageTotalCount  *int64
 	summary         model.AssetSummary
+	calls           []string
+	contexts        []*appcontext.GinContext
+	failAt          string
+	signature       model.Asset
+	assessment      model.AssetAssessment
 }
 
 func (f *fakeAssetRepository) FindByUser(ec *appcontext.GinContext, userID string, query model.AssetListQuery) (pagination.Page[model.Asset], error) {
@@ -341,9 +346,21 @@ func (f *fakeAssetRepository) SummarizeByUser(ec *appcontext.GinContext, userID 
 	return f.summary, f.findErr
 }
 
-// FindByIDForUser returns the configured fake asset.
-func (f *fakeAssetRepository) FindByIDForUser(ec *appcontext.GinContext, id string, userID string) (model.Asset, error) {
+func (f *fakeAssetRepository) operation(ec *appcontext.GinContext, name string) error {
+	f.calls = append(f.calls, name)
+	f.contexts = append(f.contexts, ec)
+	if f.failAt == name {
+		return assetrepo.ErrPersistenceFailure
+	}
+	return nil
+}
+
+func (f *fakeAssetRepository) FindAsset(ec *appcontext.GinContext, key model.Asset) (model.Asset, error) {
 	f.findByIDCalls++
+	if err := f.operation(ec, "find"); err != nil {
+		return model.Asset{}, err
+	}
+	userID, _ := ec.UserID()
 	if f.expectedUserID != "" && userID != f.expectedUserID {
 		return model.Asset{}, assetrepo.ErrRecordNotFound
 	}
@@ -353,96 +370,71 @@ func (f *fakeAssetRepository) FindByIDForUser(ec *appcontext.GinContext, id stri
 	return f.asset, nil
 }
 
-func (f *fakeAssetRepository) FindVulnerabilitiesForAsset(ec *appcontext.GinContext, assetID string, userID string) ([]model.Vulnerability, error) {
-	if f.expectedUserID != "" && userID != f.expectedUserID {
-		return nil, assetrepo.ErrRecordNotFound
-	}
-	return f.asset.Vulnerabilities, f.findErr
+func (f *fakeAssetRepository) ExistsBySignature(ec *appcontext.GinContext, asset model.Asset) (bool, error) {
+	f.signature = asset
+	return f.signatureExists, f.operation(ec, "signature")
 }
 
-// ExistsBySignatureForUser reports whether the fake duplicate exists.
-func (f *fakeAssetRepository) ExistsBySignatureForUser(ec *appcontext.GinContext, asset model.Asset, userID string) (bool, error) {
-	return f.signatureExists, nil
+func (f *fakeAssetRepository) CreateAssessment(ec *appcontext.GinContext, assessment model.AssetAssessment) (model.AssetAssessment, error) {
+	f.assessment = assessment
+	assessment.ID = "00000000-0000-4000-8000-000000000002"
+	return assessment, f.operation(ec, "create-assessment")
 }
 
-// CreateForUser returns the supplied fake asset.
-func (f *fakeAssetRepository) CreateForUser(ec *appcontext.GinContext, userID string, asset model.Asset) (model.Asset, error) {
-	if f.asset.ID != "" {
-		asset.ID = f.asset.ID
-	}
-	asset.UserID = userID
+func (f *fakeAssetRepository) CreateAsset(ec *appcontext.GinContext, asset model.Asset) (model.Asset, error) {
 	f.saved = asset
-	return asset, nil
+	asset.ID = "00000000-0000-4000-8000-000000000001"
+	return asset, f.operation(ec, "create")
 }
 
-// UpdateForUser returns the supplied fake asset.
-func (f *fakeAssetRepository) UpdateForUser(ec *appcontext.GinContext, id string, userID string, asset model.Asset) (model.Asset, error) {
+func (f *fakeAssetRepository) UpdateAsset(ec *appcontext.GinContext, asset model.Asset) error {
 	f.saved = asset
-	return asset, nil
+	return f.operation(ec, "update")
 }
 
-// DeleteForUser returns the configured fake asset.
-func (f *fakeAssetRepository) DeleteForUser(ec *appcontext.GinContext, id string, userID string) (model.Asset, error) {
-	return f.asset, nil
+func (f *fakeAssetRepository) DeleteAsset(ec *appcontext.GinContext, asset model.Asset) error {
+	return f.operation(ec, "delete")
+}
+
+func (f *fakeAssetRepository) DeleteRelationships(ec *appcontext.GinContext, asset model.Asset) error {
+	return f.operation(ec, "delete-relationships")
+}
+
+func (f *fakeAssetRepository) DeleteAssessment(ec *appcontext.GinContext, asset model.Asset) error {
+	return f.operation(ec, "delete-assessment")
+}
+
+func (f *fakeAssetRepository) DeleteUnreferencedVulnerabilities(ec *appcontext.GinContext, asset model.Asset) error {
+	return f.operation(ec, "delete-vulnerabilities")
 }
 
 var _ assetrepo.AssetRepositoryInterface = (*fakeAssetRepository)(nil)
 
-type fakeVulnerabilityRepository struct {
-	findErr error
-	saved   model.Vulnerability
-	updated model.Vulnerability
+func newTestAssetService(repo assetrepo.AssetRepositoryInterface) *assetServiceImpl {
+	svc := NewAssetService(repo)
+	svc.transactionRunner = &fakeAssetTransaction{}
+	return svc
 }
 
-func (f *fakeVulnerabilityRepository) FindAllByUser(ec *appcontext.GinContext, userID string) ([]model.Vulnerability, error) {
-	return nil, nil
+// fakeAssetTransaction records the service's transaction boundary. PostgreSQL
+// integration tests verify actual database rollback separately.
+type fakeAssetTransaction struct {
+	calls      int
+	committed  bool
+	rolledBack bool
+	context    *appcontext.GinContext
 }
 
-func (f *fakeVulnerabilityRepository) FindByIDForUser(ec *appcontext.GinContext, id string, userID string) (model.Vulnerability, error) {
-	return model.Vulnerability{}, nil
+func (r *fakeAssetTransaction) Run(ec *appcontext.GinContext, operation func(*appcontext.GinContext) error) error {
+	r.calls++
+	txContext := *ec
+	txContext.SetDatabase(&gorm.DB{})
+	r.context = &txContext
+	err := operation(r.context)
+	r.committed = err == nil
+	r.rolledBack = err != nil
+	return err
 }
-
-func (f *fakeVulnerabilityRepository) FindAffectedAssetsForUser(ec *appcontext.GinContext, vulnerabilityID string, userID string) ([]model.Asset, error) {
-	return nil, nil
-}
-
-func (f *fakeVulnerabilityRepository) FindAvailableAssetsForUser(ec *appcontext.GinContext, vulnerabilityID string, userID string) ([]model.Asset, error) {
-	return nil, nil
-}
-
-func (f *fakeVulnerabilityRepository) ExistsByCVEIDForUser(ec *appcontext.GinContext, cveID string, userID string) (bool, error) {
-	return false, nil
-}
-
-func (f *fakeVulnerabilityRepository) ExistsByCVEIDExcludingIDForUser(ec *appcontext.GinContext, cveID string, id string, userID string) (bool, error) {
-	return false, nil
-}
-
-func (f *fakeVulnerabilityRepository) FindByCVEIDForUser(ec *appcontext.GinContext, cveID string, userID string) (model.Vulnerability, error) {
-	if f.findErr != nil {
-		return model.Vulnerability{}, f.findErr
-	}
-	return f.saved, nil
-}
-
-func (f *fakeVulnerabilityRepository) CreateForUser(ec *appcontext.GinContext, userID string, vulnerability model.Vulnerability) (model.Vulnerability, error) {
-	f.saved = vulnerability
-	f.saved.ID = "00000000-0000-4000-8000-000000000099"
-	f.saved.UserID = userID
-	return f.saved, nil
-}
-
-func (f *fakeVulnerabilityRepository) UpdateForUser(ec *appcontext.GinContext, id string, userID string, vulnerability model.Vulnerability) (model.Vulnerability, error) {
-	f.updated = vulnerability
-	f.updated.ID = id
-	return f.updated, nil
-}
-
-func (f *fakeVulnerabilityRepository) DeleteForUser(ec *appcontext.GinContext, id string, userID string) (model.Vulnerability, error) {
-	return model.Vulnerability{}, nil
-}
-
-var _ vulnrepo.VulnerabilityRepositoryInterface = (*fakeVulnerabilityRepository)(nil)
 
 // newServiceContext creates a request context with an authenticated user ID.
 func newServiceContext(t *testing.T, userID string) *appcontext.GinContext {

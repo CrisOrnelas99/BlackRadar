@@ -1,7 +1,4 @@
-/*
-Package repository interface defines the asset persistence contract consumed by
-asset services.
-*/
+// Package repository defines the asset persistence contract consumed by asset services.
 package repository
 
 import (
@@ -10,65 +7,90 @@ import (
 	appcontext "blackradar/api/platform/requestcontext"
 )
 
+// AssetRepositoryInterface uses the database or transaction supplied through
+// context. Services own validation and multi-step atomicity.
 type AssetRepositoryInterface interface {
-	// FindByUser returns one filtered and ordered page of active assets in userID's organization.
+	/*
+		FindByUser returns a deterministic page of active assets in userID's
+		organization. The service supplies the authenticated user and validated
+		list options. Database failures return ErrPersistenceFailure.
+	*/
 	FindByUser(ec *appcontext.GinContext, userID string, query model.AssetListQuery) (pagination.Page[model.Asset], error)
 
-	// SummarizeByUser returns dashboard aggregate counts for active assets in userID's organization.
+	/*
+		SummarizeByUser returns aggregate counts for active assets in the
+		authenticated userID's organization, or ErrPersistenceFailure.
+	*/
 	SummarizeByUser(ec *appcontext.GinContext, userID string) (model.AssetSummary, error)
 
 	/*
-		FindByIDForUser returns one active asset matching id and userID.
-
-		Implementations must require both identifiers in the lookup and return
-		ErrRecordNotFound when the asset does not exist in userID's organization.
+		FindAsset reads asset.ID in the authenticated caller's organization,
+		including its active assessment and vulnerability relationships. Other
+		input fields do not affect scope. Missing rows return ErrRecordNotFound;
+		database failures return ErrPersistenceFailure.
 	*/
-	FindByIDForUser(ec *appcontext.GinContext, id string, userID string) (model.Asset, error)
+	FindAsset(ec *appcontext.GinContext, asset model.Asset) (model.Asset, error)
 
 	/*
-		FindVulnerabilitiesForAsset returns active vulnerabilities attached to
-		an asset in userID's organization.
-
-		Implementations must scope both the asset and vulnerability records to
-		userID and exclude soft-deleted assignments.
+		ExistsBySignature checks the service-normalized identifying fields in
+		the authenticated caller's organization. It does not normalize or validate
+		business input. Database failures return ErrPersistenceFailure.
 	*/
-	FindVulnerabilitiesForAsset(ec *appcontext.GinContext, assetID string, userID string) ([]model.Vulnerability, error)
+	ExistsBySignature(ec *appcontext.GinContext, asset model.Asset) (bool, error)
 
 	/*
-		ExistsBySignatureForUser reports whether userID already owns an asset with
-		the same normalized identifying fields.
-
-		This supports service-level duplicate checks; it should not decide business
-		meaning beyond database existence.
+		CreateAssessment inserts a service-initialized assessment and returns its
+		generated metadata. The caller must include this and CreateAsset in the
+		same context-carried transaction. Constraint failures retain repository
+		sentinels; other database failures return ErrPersistenceFailure.
 	*/
-	ExistsBySignatureForUser(ec *appcontext.GinContext, asset model.Asset, userID string) (bool, error)
+	CreateAssessment(ec *appcontext.GinContext, assessment model.AssetAssessment) (model.AssetAssessment, error)
 
 	/*
-		CreateForUser persists a new asset in userID's organization and returns the created
-			row with generated identifiers.
-
-			Implementations should enforce persistence constraints, set ownership at
-			the database boundary, and return repository sentinel errors for duplicate,
-			foreign-key, check-constraint, or persistence failures.
+		CreateAsset inserts a validated, service-initialized asset, with trusted
+		ownership and an already-persisted assessment ID. Associations are not
+		saved implicitly. Returns generated metadata or repository constraint /
+		persistence errors; does not manage the caller's transaction.
 	*/
-	CreateForUser(ec *appcontext.GinContext, userID string, asset model.Asset) (model.Asset, error)
+	CreateAsset(ec *appcontext.GinContext, asset model.Asset) (model.Asset, error)
 
 	/*
-		UpdateForUser applies asset updates to the row matching id and userID and
-		returns the updated asset.
-
-		Implementations must scope by both id and userID, preserve ownership, and
-		return ErrRecordNotFound when no owned asset matches.
+		UpdateAsset writes inventory columns of asset.ID in the authenticated
+		caller's organization, including null optional values. Identity, ownership,
+		risk and associations are preserved; updater metadata comes from context.
+		Never inserts. Missing rows return ErrRecordNotFound; failures retain
+		repository constraint / persistence sentinels.
 	*/
-	UpdateForUser(ec *appcontext.GinContext, id string, userID string, asset model.Asset) (model.Asset, error)
+	UpdateAsset(ec *appcontext.GinContext, asset model.Asset) error
 
 	/*
-		DeleteForUser removes the asset matching id and userID and returns the
-		deleted asset state.
-
-		Implementations must scope by both id and userID, keep related persistence
-		cleanup atomic when applicable, and return ErrRecordNotFound when no owned
-		asset matches.
+		DeleteAsset soft-deletes asset.ID in the authenticated caller's
+		organization, without related cleanup. Missing rows return
+		ErrRecordNotFound; database failures return ErrPersistenceFailure.
 	*/
-	DeleteForUser(ec *appcontext.GinContext, id string, userID string) (model.Asset, error)
+	DeleteAsset(ec *appcontext.GinContext, asset model.Asset) error
+
+	/*
+		DeleteRelationships soft-deletes active assignments for the scoped,
+		active asset.ID. The service calls it before DeleteAsset in the same
+		transaction. Database failures return ErrPersistenceFailure.
+	*/
+	DeleteRelationships(ec *appcontext.GinContext, asset model.Asset) error
+
+	/*
+		DeleteAssessment soft-deletes the assessment referenced by asset.ID in
+		the caller's organization, including after the asset is soft-deleted.
+		The stored foreign key is authoritative. Database failures return
+		ErrPersistenceFailure; the service owns cleanup policy and atomicity.
+	*/
+	DeleteAssessment(ec *appcontext.GinContext, asset model.Asset) error
+
+	/*
+		DeleteUnreferencedVulnerabilities conditionally soft-deletes the supplied
+		asset's vulnerability IDs in the caller's organization only when no
+		active assignments remain. The service supplies the loaded pre-delete
+		snapshot and decides when cleanup applies. Uses the caller's transaction;
+		database failures return ErrPersistenceFailure.
+	*/
+	DeleteUnreferencedVulnerabilities(ec *appcontext.GinContext, asset model.Asset) error
 }
