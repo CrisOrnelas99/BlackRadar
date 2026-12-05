@@ -46,7 +46,7 @@ security:
 	cd BlackRadar && \
 	tool_dir="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tool_dir"' EXIT; \
-	GOBIN="$$tool_dir" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4; \
+	GOBIN="$$tool_dir" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0; \
 	"$$tool_dir/govulncheck" ./...
 	cd BlackRadar/ui && npm audit --audit-level=high
 
