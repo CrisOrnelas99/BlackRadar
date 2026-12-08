@@ -18,6 +18,7 @@ desktop.ini
 *~
 BlackRadar/ui/.env
 BlackRadar/bin/
+BlackRadar/docs/epic/
 
 # Local project guidance docs
 .agents/
