@@ -159,8 +159,8 @@ AssetManagementRisk/
 
 <img src="BlackRadar/ui/public/README/affected-assets.png" alt="Affected assets page" width="800" />
 
-See [asset-vulnerability-assignment.md](BlackRadar/docs/asset-vulnerability-assignment.md) and [ai-cpe-and-cve-matching.md](BlackRadar/docs/ai-cpe-and-cve-matching.md) for workflow details and route behavior.
-See [dashboard-ai-summary.md](BlackRadar/docs/dashboard-ai-summary.md) for the dashboard AI workflow.
+See [asset-vulnerability-assignment.md](BlackRadar/docs/design/asset-vulnerability-assignment.md) and [ai-cpe-and-cve-matching.md](BlackRadar/docs/design/ai-cpe-and-cve-matching.md) for workflow details and route behavior.
+See [dashboard-ai-summary.md](BlackRadar/docs/design/dashboard-ai-summary.md) for the dashboard AI workflow.
 
 ## Security model
 
@@ -171,7 +171,7 @@ See [dashboard-ai-summary.md](BlackRadar/docs/dashboard-ai-summary.md) for the d
 - Asset-risk updates and relationship writes share transaction boundaries.
 - Core records and asset-vulnerability relationships use soft-delete behavior where recovery and history matter.
 
-Read [security-boundaries.md](BlackRadar/docs/security-boundaries.md) for the full trust-boundary and error-handling model.
+Read [security-boundaries.md](BlackRadar/docs/design/security-boundaries.md) for the full trust-boundary and error-handling model.
 
 ## Development checks
 
@@ -189,14 +189,14 @@ For focused feature work, run the smallest relevant test package or component sp
 
 ## Documentation
 
-- [NVD integration](BlackRadar/docs/nvd-integration.md)
-- [Asset-vulnerability assignment](BlackRadar/docs/asset-vulnerability-assignment.md)
-- [CPE and CVE matching](BlackRadar/docs/ai-cpe-and-cve-matching.md)
-- [Dashboard AI summary](BlackRadar/docs/dashboard-ai-summary.md)
-- [Asset risk](BlackRadar/docs/asset-risk.md)
-- [Frontend architecture](BlackRadar/docs/frontend-angular.md)
-- [Pagination](BlackRadar/docs/pagination.md)
-- [Infrastructure](BlackRadar/docs/infrastructure.md)
+- [NVD integration](BlackRadar/docs/design/nvd-integration.md)
+- [Asset-vulnerability assignment](BlackRadar/docs/design/asset-vulnerability-assignment.md)
+- [CPE and CVE matching](BlackRadar/docs/design/ai-cpe-and-cve-matching.md)
+- [Dashboard AI summary](BlackRadar/docs/design/dashboard-ai-summary.md)
+- [Asset risk](BlackRadar/docs/design/asset-risk.md)
+- [Frontend architecture](BlackRadar/docs/design/frontend-angular.md)
+- [Pagination](BlackRadar/docs/design/pagination.md)
+- [Infrastructure](BlackRadar/docs/design/infrastructure.md)
 
 ## Concepts
 
